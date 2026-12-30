@@ -196,7 +196,7 @@ Deploy-time env vars:
 
 | Variable | Default | Purpose |
 | -- | -- | -- |
-| `TRUSTED_PROXY` | `0` | Set to `1` when running behind a reverse proxy; the rate limiter then keys on `x-forwarded-for` / `x-real-ip`. |
+| `TRUSTED_PROXY` | `0` | Set to `1` only behind a reverse proxy that always sets `X-Real-IP`; the rate limiter then keys on it. `docker-compose.yml` sets it. |
 | `PYGUARD_PYTHON_BINS` | *(empty)* | Platform-delimited list of Python binaries to use instead of probing `$PATH` (`:` on Linux/macOS, `;` on Windows). |
 | `PYGUARD_TARGET_MINORS` | `3.9,3.10,3.11,3.12,3.13,3.14` | CPython minor versions that must be present before generating stubs. Comma-separated versions and ranges such as `3.9-3.14` are accepted. Narrow this only when intentionally producing limited-target artifacts. |
 | `PYGUARD_ALLOW_PARTIAL_PYTHONS` | *(unset)* | Local `gen-v5-stub.mjs` escape hatch that permits generating a stub with only discovered Python minors. Do not set in production. |

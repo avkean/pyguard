@@ -96,7 +96,7 @@ function prepareInterpreterSource(): string {
     return Buffer.from(src).toString("utf8");
 }
 
-function assertUnsupportedRuntimeMessage(interpreterSource: string): void {
+async function assertUnsupportedRuntimeMessage(interpreterSource: string): Promise<void> {
     if (PYTHONS.length < 2) {
         console.log("SKIP  unsupported-runtime diagnostic (need at least 2 Python builds)");
         return;
@@ -111,7 +111,7 @@ function assertUnsupportedRuntimeMessage(interpreterSource: string): void {
     const source = "print('should not run')\n";
     const schema = makeV5Schema();
     const compileAndPackCode = createCompileAndPackCode([buildOnly]);
-    const obf = obfuscatePythonCode(source, {
+    const obf = await obfuscatePythonCode(source, {
         v5IR: buildV5IR(source, schema),
         interpreterSource,
         compileAndPackCode,
@@ -132,7 +132,7 @@ function assertUnsupportedRuntimeMessage(interpreterSource: string): void {
     console.log(`PASS  unsupported-runtime diagnostic  built py${buildOnly.major}.${buildOnly.minor} ran py${runWith.major}.${runWith.minor}`);
 }
 
-function assertSourceSyntaxCoverageRejectsNewerSyntax(): void {
+async function assertSourceSyntaxCoverageRejectsNewerSyntax(): Promise<void> {
     const has39 = PYTHONS.some((p) => p.major === 3 && p.minor === 9);
     const has310Plus = PYTHONS.some((p) => p.major === 3 && p.minor >= 10);
     if (!has39 || !has310Plus) {
@@ -141,7 +141,7 @@ function assertSourceSyntaxCoverageRejectsNewerSyntax(): void {
     }
     const source = "match 1:\n    case 1:\n        pass\n";
     try {
-        assertSourceSyntaxCoverage(PYTHONS, source, "<syntax_gate>");
+        await assertSourceSyntaxCoverage(PYTHONS, source, "<syntax_gate>");
     } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         if (message.includes("target CPython 3.9")) {
@@ -153,7 +153,7 @@ function assertSourceSyntaxCoverageRejectsNewerSyntax(): void {
     throw new Error("source syntax coverage diagnostic failed: newer syntax was accepted for py3.9 target");
 }
 
-function main() {
+async function main() {
     if (!fs.existsSync(OUT_DIR)) fs.mkdirSync(OUT_DIR, { recursive: true });
 
     const interpreterSource = prepareInterpreterSource();
@@ -173,7 +173,7 @@ function main() {
         const src = fs.readFileSync(srcPath, "utf8");
         const schema = makeV5Schema();
 
-        const obf = obfuscatePythonCode(src, {
+        const obf = await obfuscatePythonCode(src, {
             v5IR: buildV5IR(src, schema),
             interpreterSource,
             compileAndPackCode,
@@ -214,8 +214,8 @@ function main() {
         process.exit(1);
     }
 
-    assertUnsupportedRuntimeMessage(interpreterSource);
-    assertSourceSyntaxCoverageRejectsNewerSyntax();
+    await assertUnsupportedRuntimeMessage(interpreterSource);
+    await assertSourceSyntaxCoverageRejectsNewerSyntax();
 }
 
 main();

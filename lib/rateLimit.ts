@@ -60,17 +60,10 @@ export function createRateLimiter(cfg: RateLimiterConfig) {
     };
 }
 
-// Best-effort client-IP extraction. Trusts x-forwarded-for only as a hint;
-// behind a reverse proxy set TRUSTED_PROXY=1 to use the leftmost hop.
-export function clientIp(headers: Headers, remote: string | null): string {
-    if (process.env.TRUSTED_PROXY === "1") {
-        const xff = headers.get("x-forwarded-for");
-        if (xff) {
-            const first = xff.split(",")[0]?.trim();
-            if (first) return first;
-        }
-        const real = headers.get("x-real-ip");
-        if (real) return real.trim();
-    }
-    return remote || "unknown";
+// X-Real-IP is only believed when TRUSTED_PROXY=1, meaning a proxy in front
+// always sets it. X-Forwarded-For is ignored because visitors can send their
+// own. Without a trusted proxy, everyone shares one bucket.
+export function clientIp(headers: Headers): string {
+    const ip = process.env.TRUSTED_PROXY === "1" && headers.get("x-real-ip");
+    return ip || "unknown";
 }

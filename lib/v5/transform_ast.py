@@ -2568,22 +2568,19 @@ class _SemanticIslandRewriter(ast.NodeTransformer):
     def _best_region(self, body):
         if not body:
             return None
-        if self._decisive_body(body, whole_body=True):
-            compiler = _SemanticIslandCompiler(
-                self.ng, self.slot_name, self.build_secret, randomize=False
-            )
-            if compiler.supports(body):
-                return (0, len(body))
+        compiler = _SemanticIslandCompiler(
+            self.ng, self.slot_name, self.build_secret, randomize=False
+        )
+        if self._decisive_body(body, whole_body=True) and compiler.supports(body):
+            return (0, len(body))
         best = None
         best_score = -1
         for start in range(len(body)):
-            for end in range(start + 2, len(body) + 1):
+            last = min(start + self.MAX_STMTS, len(body))
+            for end in range(start + 2, last + 1):
                 region = body[start:end]
-                compiler = _SemanticIslandCompiler(
-                    self.ng, self.slot_name, self.build_secret, randomize=False
-                )
                 if not compiler.supports(region):
-                    continue
+                    break
                 if not self._decisive_body(region, whole_body=False):
                     continue
                 score = sum(1 for stmt in region for _ in ast.walk(stmt))

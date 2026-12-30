@@ -1261,16 +1261,19 @@ export interface ObfuscateOpts {
     // Build-time interpreter source text. The v5 path compiles this into
     // a per-version code-pack before encrypting it into the boot bundle.
     interpreterSource?: string;
+    // interpreterSource already compiled and compressed, for callers that
+    // reuse it between runs.
+    packedInterpreter?: Uint8Array;
     // Build-time compiler that turns Python source into a multi-version
     // code-pack keyed by the target CPython minor.
-    compileAndPackCode?: (source: string, filename: string) => Uint8Array;
+    compileAndPackCode?: (source: string, filename: string) => Uint8Array | Promise<Uint8Array>;
     // LZMA compressor (shelled out to Python on the build side). Used to
     // squeeze the stage1 / stage2 / interpreter code-pack payloads before
     // encryption.
-    compress?: (bytes: Uint8Array) => Uint8Array;
+    compress?: (bytes: Uint8Array) => Uint8Array | Promise<Uint8Array>;
 }
 
-export function obfuscatePythonCode(input: string, opts?: ObfuscateOpts): string {
+export async function obfuscatePythonCode(input: string, opts?: ObfuscateOpts): Promise<string> {
     if (typeof input !== "string") {
         throw new Error("obfuscatePythonCode: input must be a string");
     }
@@ -2252,8 +2255,8 @@ ${END_MARKER}
         );
 
         // ---- 1. Encrypt the compressed interpreter code-pack -------------
-        const interpCodePack = opts.compileAndPackCode(opts.interpreterSource, '<pg_i>');
-        const interpPackedCompressed = opts.compress(interpCodePack);
+        const interpPackedCompressed = opts.packedInterpreter ??
+            await opts.compress(await opts.compileAndPackCode(opts.interpreterSource, '<pg_i>'));
 
         // Interpreter cipher: seed + interpLabel only.
         //
@@ -2328,8 +2331,8 @@ ${END_MARKER}
             { n_seed, n_kd, n_dec, n_tchk },
             { bootBundleVar: s2_bootVar, bootFuncName: BOOT_FUNC_NAME, interpCodeVar: s2_interpVar },
         );
-        const stage2CodePack = opts.compileAndPackCode(stage2Src, '<pg_s2>');
-        const stage2PackedCompressed = opts.compress(stage2CodePack);
+        const stage2CodePack = await opts.compileAndPackCode(stage2Src, '<pg_s2>');
+        const stage2PackedCompressed = await opts.compress(stage2CodePack);
         const bootBundle = packV5BootBundle({
             interpLabel,
             irLabel,
@@ -2492,17 +2495,17 @@ ${n_ftype}(${s1_co2}, ${s1_uns})()
 
     let stage1Bytes: Uint8Array;
     if (opts && opts.v5IR && opts.compileAndPackCode && stage1BundleConfig) {
-        const stage1PGCV = opts.compileAndPackCode(stage1Src, '<pg_s1>');
+        const stage1PGCV = await opts.compileAndPackCode(stage1Src, '<pg_s1>');
         stage1Bytes = packStage1Bundle(
             parsePGCVCodePack(stage1PGCV),
             stage1BundleConfig,
         );
     } else {
         const stage1Raw = opts && opts.compileAndPackCode
-            ? opts.compileAndPackCode(stage1Src, '<pg_s1>')
+            ? await opts.compileAndPackCode(stage1Src, '<pg_s1>')
             : strToUtf8(stage1Src);
         stage1Bytes = opts && opts.compress
-            ? opts.compress(stage1Raw)
+            ? await opts.compress(stage1Raw)
             : stage1Raw;
     }
     const encStage1 = encrypt(stage1Bytes, params1, prof);

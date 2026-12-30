@@ -15,7 +15,7 @@
 // marshal.loads event per stage on the matching entry's bytes only.
 
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -47,6 +47,24 @@ function subprocessEnv(extra = {}) {
     }
     if (!env.PATH) env.PATH = '';
     return { ...env, ...extra };
+}
+
+// Resolves even when the child fails, so callers can inspect error and stderr.
+export function runPython(bin, args, { input, ...options }) {
+    return new Promise((resolve) => {
+        const child = execFile(
+            bin,
+            args,
+            { killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, ...options },
+            (error, stdout, stderr) => {
+                const timedOut = Boolean(error?.killed) && !error.code;
+                resolve({ error, timedOut, stdout, stderr });
+            },
+        );
+        // A child that exits before reading all its input breaks the pipe.
+        child.stdin.on('error', () => {});
+        child.stdin.end(input);
+    });
 }
 
 function probeBin(bin) {
@@ -221,7 +239,7 @@ function lastMeaningfulStderrLine(stderr) {
     return lines[lines.length - 1] || 'syntax check failed';
 }
 
-export function assertSourceSyntaxCoverage(pythons, source, filename = '<pg>') {
+export async function assertSourceSyntaxCoverage(pythons, source, filename = '<pg>') {
     if (typeof source !== 'string') {
         throw new Error('source syntax coverage check requires a string source');
     }
@@ -230,18 +248,16 @@ export function assertSourceSyntaxCoverage(pythons, source, filename = '<pg>') {
         'ast.parse(sys.stdin.read(), filename=sys.argv[1], mode="exec")',
     ].join('\n');
     for (const py of pythons || []) {
-        const r = spawnSync(py.bin, ['-c', snippet, filename], {
+        const r = await runPython(py.bin, ['-c', snippet, filename], {
             input: source,
-            encoding: 'utf-8',
             env: subprocessEnv(),
             timeout: SYNTAX_TIMEOUT_MS,
-            killSignal: 'SIGKILL',
         });
         const label = `${py.major}.${py.minor}`;
-        if (r.error && r.error.code === 'ETIMEDOUT') {
+        if (r.timedOut) {
             throw new Error(`source syntax check timed out on CPython ${label}`);
         }
-        if (r.status !== 0) {
+        if (r.error) {
             throw new Error(
                 `source is not syntax-compatible with target CPython ${label}: ` +
                 lastMeaningfulStderrLine(r.stderr),
@@ -250,24 +266,21 @@ export function assertSourceSyntaxCoverage(pythons, source, filename = '<pg>') {
     }
 }
 
-function compileWithModeOne(pythonBin, source, filename, mode, tagMagic) {
-    const r = spawnSync(pythonBin, [BUILD_IR_PATH], {
+async function compileWithModeOne(pythonBin, source, filename, mode, tagMagic) {
+    const r = await runPython(pythonBin, [BUILD_IR_PATH], {
         input: source,
-        encoding: 'utf-8',
         env: subprocessEnv({
             PYGUARD_MODE: mode,
             PYGUARD_FILENAME: filename || '<pg>',
         }),
-        maxBuffer: 64 * 1024 * 1024,
         timeout: COMPILE_TIMEOUT_MS,
-        killSignal: 'SIGKILL',
     });
-    if (r.error && r.error.code === 'ETIMEDOUT') {
+    if (r.timedOut) {
         throw new Error(
             `compile_with_mode subprocess (${pythonBin}, ${mode}, ${filename || '<pg>'}) timed out after ${COMPILE_TIMEOUT_MS}ms`,
         );
     }
-    if (r.status !== 0) {
+    if (r.error) {
         throw new Error('compile_with_mode subprocess (' + pythonBin + ') failed: ' + r.stderr);
     }
     const buf = Buffer.from(r.stdout.trim(), 'base64');
@@ -336,14 +349,14 @@ export function createCompileAndMarshal(pythons) {
         throw new Error('createCompileAndMarshal: no Python toolchains discovered');
     }
     const cache = new Map();
-    return (source, filename) => {
+    return async (source, filename) => {
         const cacheKey = `${filename || '<pg>'}\0${source}`;
         const cached = cache.get(cacheKey);
         if (cached) return cached;
         const entries = [];
         const seen = new Set();
         for (const b of builds) {
-            const entry = compileAndMarshalOne(b.bin, source, filename);
+            const entry = await compileAndMarshalOne(b.bin, source, filename);
             const key = entry.major + '.' + entry.minor;
             if (seen.has(key)) continue;
             seen.add(key);
@@ -361,14 +374,14 @@ export function createCompileAndPackCode(pythons) {
         throw new Error('createCompileAndPackCode: no Python toolchains discovered');
     }
     const cache = new Map();
-    return (source, filename) => {
+    return async (source, filename) => {
         const cacheKey = `${filename || '<pg>'}\0${source}`;
         const cached = cache.get(cacheKey);
         if (cached) return cached;
         const entries = [];
         const seen = new Set();
         for (const b of builds) {
-            const entry = compileAndPackCodeOne(b.bin, source, filename);
+            const entry = await compileAndPackCodeOne(b.bin, source, filename);
             const key = entry.major + '.' + entry.minor;
             if (seen.has(key)) continue;
             seen.add(key);

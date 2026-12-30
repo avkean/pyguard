@@ -1,7 +1,6 @@
 import "./globals.css"
 import type { Metadata } from "next"
 import { JetBrains_Mono, Inter, IBM_Plex_Serif } from "next/font/google"
-import { Toaster } from "@/components/ui/toaster"
 
 const inter = Inter({
   subsets: ["latin"],
@@ -29,7 +28,7 @@ const serif = IBM_Plex_Serif({
 export const metadata: Metadata = {
   title: "PyGuard — Python Obfuscator",
   description:
-    "Multi-layer Python obfuscation against static analysis, LLM recovery, and runtime introspection. Runs entirely in your browser.",
+    "Multi-layer Python obfuscation against static analysis, LLM recovery, and runtime introspection.",
 }
 
 export default function RootLayout({
@@ -43,7 +42,6 @@ export default function RootLayout({
         className={`${inter.variable} ${mono.variable} ${serif.variable} font-sans antialiased bg-[#070708] text-white min-h-[100dvh]`}
       >
         {children}
-        <Toaster />
       </body>
     </html>
   )

@@ -26,8 +26,10 @@ COPY package*.json ./
 RUN npm ci
 
 COPY . .
+# next/swc is the build-time compiler; `next start` doesn't load it.
 RUN npm run build \
- && npm prune --omit=dev
+ && npm prune --omit=dev \
+ && rm -rf .next/cache node_modules/@next/swc-*
 
 
 # -------------------- runner (Ubuntu + deadsnakes) --------------------
@@ -78,8 +80,8 @@ COPY --from=builder --chown=pyguard:pyguard /app/scripts        ./scripts
 # Empty by default → discoverPythons() probes $PATH for python3.9..3.14.
 ENV PYGUARD_PYTHON_BINS=""
 
-# When running behind a reverse proxy that sets x-forwarded-for, flip this on
-# so the rate limiter keys on real client IPs rather than the proxy's.
+# Set to 1 only behind a proxy that always sets X-Real-IP, so the rate limiter
+# counts each visitor separately. docker-compose.yml does this.
 ENV TRUSTED_PROXY="0"
 
 USER pyguard

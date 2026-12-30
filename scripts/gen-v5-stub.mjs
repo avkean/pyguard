@@ -244,7 +244,7 @@ if (!process.env.PYGUARD_ALLOW_PARTIAL_PYTHONS) {
 const buildIrPython = pythons[pythons.length - 1].bin;
 console.error(`gen-v5-stub: using ${buildIrPython} for IR packaging`);
 try {
-    assertSourceSyntaxCoverage(pythons, userSource, args.src);
+    await assertSourceSyntaxCoverage(pythons, userSource, args.src);
 } catch (err) {
     console.error(`gen-v5-stub: ${err.message}`);
     process.exit(3);
@@ -297,7 +297,7 @@ const compileAndPackCode = createCompileAndPackCode(pythons);
 
 const compressed = Uint8Array.from(Buffer.from(irArtifacts.compressed, 'base64'));
 const manifest = Uint8Array.from(Buffer.from(irArtifacts.manifest, 'base64'));
-const stub = obfuscatePythonCode(userSource, {
+const stub = await obfuscatePythonCode(userSource, {
     v5IR: { compressed, manifest, schema },
     interpreterSource,
     compileAndPackCode,

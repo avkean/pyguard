@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from "next/server";
-import { spawnSync } from "node:child_process";
 import zlib from "node:zlib";
 import path from "node:path";
 import { obfuscatePythonCode } from "@/lib/obfuscate";
@@ -9,6 +8,7 @@ import {
     assertSourceSyntaxCoverage,
     createCompileAndPackCode,
     discoverPythons,
+    runPython,
     selectTargetPythons,
 } from "@/scripts/multi_marshal.mjs";
 import { createRateLimiter, clientIp } from "@/lib/rateLimit";
@@ -24,9 +24,14 @@ export const maxDuration = 180;
  *  the obfuscator's own complexity becomes quadratic above this). */
 const MAX_SOURCE_BYTES = 1_000_000;
 
-/** Per-subprocess wall-clock caps. Route's maxDuration (60 s) bounds the whole
- *  handler; these bound individual spawns so a single hung Python doesn't
- *  consume the entire budget and starve the response path. */
+/** JSON escaping can double the size of ordinary source (newlines, quotes). */
+const MAX_BODY_BYTES = 2 * MAX_SOURCE_BYTES + 1024;
+
+/** Each run keeps about one core busy, and the host has four to share. */
+const MAX_CONCURRENT_RUNS = 2;
+
+/** Per-subprocess wall-clock caps. `next start` does not enforce maxDuration,
+ *  so these are what stops a hung Python. */
 const BUILD_IR_TIMEOUT_MS = 45_000;
 const LZMA_TIMEOUT_MS = 20_000;
 
@@ -84,19 +89,18 @@ function subprocessEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
     return { ...base, ...extra } as NodeJS.ProcessEnv;
 }
 
-function makeLzmaCompressor(pyBin: string): (b: Uint8Array) => Uint8Array {
-    return (bytes) => {
-        const r = spawnSync(pyBin, ["-c", LZMA_COMPRESS_SNIPPET], {
+function makeLzmaCompressor(pyBin: string): (b: Uint8Array) => Promise<Uint8Array> {
+    return async (bytes) => {
+        const r = await runPython(pyBin, ["-c", LZMA_COMPRESS_SNIPPET], {
             input: Buffer.from(bytes),
-            maxBuffer: 256 * 1024 * 1024,
+            encoding: "buffer",
             env: subprocessEnv({}),
             timeout: LZMA_TIMEOUT_MS,
-            killSignal: "SIGKILL",
         });
-        if (r.error && (r.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+        if (r.timedOut) {
             throw new Error("lzma compress timed out");
         }
-        if (r.status !== 0) {
+        if (r.error) {
             throw new Error(`lzma compress failed: ${r.stderr?.toString()}`);
         }
         return Uint8Array.from(r.stdout);
@@ -116,6 +120,19 @@ function formatPyError(stderr: string): { message: string; kind: ErrorKind } {
         message: last.replace(/\(<(?:unknown|stdin)>,\s*/, "("),
         kind: isSyntax ? "syntax" : "python",
     };
+}
+
+/** Reads the request body, or returns null once it passes MAX_BODY_BYTES. */
+async function readBody(req: NextRequest): Promise<string | null> {
+    if (!req.body) return "";
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of req.body as unknown as AsyncIterable<Uint8Array>) {
+        size += chunk.length;
+        if (size > MAX_BODY_BYTES) return null;
+        chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString("utf-8");
 }
 
 function parseSource(body: unknown): string | NextResponse {
@@ -142,6 +159,11 @@ function parseSource(body: unknown): string | NextResponse {
 
 let cachedPythons: PyInfo[] | null = null;
 
+const INTERPRETER_SOURCE = zlib
+    .inflateRawSync(Buffer.from(INTERPRETER_SRC_B64, "base64"))
+    .toString("utf8");
+let packedInterpreter: Uint8Array | null = null;
+
 function getPythons(): PyInfo[] {
     if (cachedPythons) return cachedPythons;
     const found = discoverPythons() as PyInfo[];
@@ -156,9 +178,17 @@ function getPythons(): PyInfo[] {
 // Handler
 // ---------------------------------------------------------------------------
 
+/** Clients with a run in progress. */
+const running = new Set<string>();
+
+function internalError(message: string, detail: unknown) {
+    console.error(`[pyguard] ${message}:`, detail);
+    return jsonError(500, message);
+}
+
 export async function POST(req: NextRequest) {
     // 0. Rate-limit before doing anything expensive.
-    const ip = clientIp(req.headers, null);
+    const ip = clientIp(req.headers);
     const rl = rateLimit(ip);
     const rlHeaders: Record<string, string> = {
         "X-RateLimit-Limit": String(RATE_LIMIT_CAPACITY),
@@ -176,28 +206,46 @@ export async function POST(req: NextRequest) {
     // 1. Validate input
     let body: unknown;
     try {
-        body = await req.json();
+        const text = await readBody(req);
+        if (text === null) {
+            return jsonError(413, `source exceeds ${MAX_SOURCE_BYTES} bytes`);
+        }
+        body = JSON.parse(text);
     } catch {
         return jsonError(400, "invalid JSON body");
     }
     const maybeSource = parseSource(body);
     if (maybeSource instanceof NextResponse) return maybeSource;
-    const source = maybeSource;
 
-    // 2. Discover toolchains
+    // 2. One run per client, and a small cap overall
+    if (running.has(ip) || running.size >= MAX_CONCURRENT_RUNS) {
+        return jsonError(
+            503,
+            running.has(ip)
+                ? "your previous run is still going"
+                : "the server is busy, try again in a moment",
+            "rate_limit",
+            { ...rlHeaders, "Retry-After": "5" },
+        );
+    }
+    running.add(ip);
+    try {
+        return await obfuscate(maybeSource, rlHeaders);
+    } finally {
+        running.delete(ip);
+    }
+}
+
+async function obfuscate(source: string, headers: Record<string, string>) {
+    // 3. Discover toolchains
     let pythons: PyInfo[];
     try {
         pythons = getPythons();
     } catch (e) {
-        return jsonError(
-            500,
-            `server build toolchain missing: ${
-                e instanceof Error ? e.message : String(e)
-            }`,
-        );
+        return internalError("server build toolchain missing", e);
     }
     try {
-        assertSourceSyntaxCoverage(pythons, source, "<user>");
+        await assertSourceSyntaxCoverage(pythons, source, "<user>");
     } catch (e) {
         return jsonError(
             400,
@@ -206,23 +254,20 @@ export async function POST(req: NextRequest) {
         );
     }
 
-    // 3. Lift user source → IR with the newest discovered Python. The emitted
+    // 4. Lift user source → IR with the newest discovered Python. The emitted
     //    IR is marshal-independent JSON, but parsing with the newest toolchain
     //    accepts newer source syntax when the server has that Python installed.
     const buildPython = pythons[pythons.length - 1].bin;
     const schema = makeV5Schema();
-    const ir = spawnSync(buildPython, [BUILD_IR_PATH], {
+    const ir = await runPython(buildPython, [BUILD_IR_PATH], {
         input: source,
-        encoding: "utf-8",
         env: subprocessEnv({ PYGUARD_V5_SCHEMA: JSON.stringify(schema) }),
-        maxBuffer: 64 * 1024 * 1024,
         timeout: BUILD_IR_TIMEOUT_MS,
-        killSignal: "SIGKILL",
     });
-    if (ir.error && (ir.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+    if (ir.timedOut) {
         return jsonError(504, "build_ir timed out", "internal");
     }
-    if (ir.status !== 0) {
+    if (ir.error) {
         const { message, kind } = formatPyError(ir.stderr || "");
         return jsonError(400, message, kind);
     }
@@ -234,37 +279,18 @@ export async function POST(req: NextRequest) {
     try {
         artifacts = JSON.parse(ir.stdout.trim());
     } catch (e) {
-        return jsonError(
-            500,
-            `build_ir output invalid: ${
-                e instanceof Error ? e.message : String(e)
-            }`,
-        );
-    }
-
-    // 4. Prepare the interpreter source and the code-pack compiler used
-    //    by stage1 / stage2 / interpreter packaging.
-    let interpreterSource = "";
-    const compress = makeLzmaCompressor(buildPython);
-    const compileAndPackCode = createCompileAndPackCode(pythons);
-    try {
-        const interpSrcBytes = zlib.inflateRawSync(
-            Buffer.from(INTERPRETER_SRC_B64, "base64"),
-        );
-        interpreterSource = Buffer.from(interpSrcBytes).toString("utf8");
-    } catch (e) {
-        return jsonError(
-            500,
-            `interpreter prepare failed: ${
-                e instanceof Error ? e.message : String(e)
-            }`,
-        );
+        return internalError("build_ir output invalid", e);
     }
 
     // 5. Produce the stub
+    const compress = makeLzmaCompressor(buildPython);
+    const compileAndPackCode = createCompileAndPackCode(pythons);
     let stub: string;
     try {
-        stub = obfuscatePythonCode(source, {
+        packedInterpreter ??= await compress(
+            await compileAndPackCode(INTERPRETER_SOURCE, "<pg_i>"),
+        );
+        stub = await obfuscatePythonCode(source, {
             v5IR: {
                 compressed: Uint8Array.from(
                     Buffer.from(artifacts.compressed, "base64"),
@@ -274,12 +300,13 @@ export async function POST(req: NextRequest) {
                 ),
                 schema,
             },
-            interpreterSource,
+            interpreterSource: INTERPRETER_SOURCE,
+            packedInterpreter,
             compileAndPackCode,
             compress,
         });
     } catch (e) {
-        return jsonError(500, e instanceof Error ? e.message : String(e));
+        return internalError("obfuscation failed", e);
     }
 
     return new NextResponse(stub, {
@@ -291,7 +318,7 @@ export async function POST(req: NextRequest) {
             "X-PyGuard-Targets": pythons
                 .map((p) => `${p.major}.${p.minor}`)
                 .join(","),
-            ...rlHeaders,
+            ...headers,
         },
     });
 }

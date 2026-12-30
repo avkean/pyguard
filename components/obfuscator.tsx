@@ -5,9 +5,11 @@ import CodeEditor from "./code-editor"
 import { Copy, Check, AlertCircle, CornerDownLeft } from "lucide-react"
 import { cn } from "@/lib/utils"
 
+type ErrorKind = "syntax" | "python" | "internal" | "rate_limit"
+
 class BuildIRError extends Error {
-  kind: "syntax" | "python" | "internal"
-  constructor(message: string, kind: "syntax" | "python" | "internal") {
+  kind: ErrorKind
+  constructor(message: string, kind: ErrorKind) {
     super(message)
     this.name = "BuildIRError"
     this.kind = kind
@@ -21,7 +23,7 @@ async function obfuscateViaServer(source: string): Promise<string> {
     body: JSON.stringify({ source }),
   })
   if (!res.ok) {
-    let payload: { error?: string; kind?: "syntax" | "python" | "internal" } = {}
+    let payload: { error?: string; kind?: ErrorKind } = {}
     try {
       payload = await res.json()
     } catch {
@@ -48,7 +50,7 @@ if __name__ == "__main__":
 type Tab = "input" | "output"
 
 type UiError = {
-  kind: "syntax" | "python" | "internal" | "empty"
+  kind: ErrorKind | "empty"
   title: string
   message: string
 }
@@ -96,6 +98,7 @@ export default function Obfuscator() {
           syntax: "Python syntax error",
           python: "Python compile error",
           internal: "Internal error",
+          rate_limit: "Please wait",
         }
         setError({ kind: e.kind, title: titles[e.kind], message: e.message })
       } else {
